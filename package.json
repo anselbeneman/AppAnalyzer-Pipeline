@@ -1,0 +1,13 @@
+{
+  "name": "node-fastapi-worker-system",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "pnpm --dir apps/web build",
+    "db:migrate": "node scripts/run-alembic.mjs upgrade head",
+    "test:node": "pnpm --dir apps/web test",
+    "test:python": "node scripts/run-python-tests.mjs",
+    "test": "pnpm test:node && pnpm test:python",
+    "typecheck": "pnpm --dir apps/web typecheck"
+  }
+}
