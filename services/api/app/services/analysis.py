@@ -2,7 +2,7 @@ import hashlib
 import json
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -95,14 +95,23 @@ def create_analysis(payload: AnalyzeRequest, db: Session) -> AnalyzeResponse:
 
 
 def retry_analysis_task(task: AnalysisTask, db: Session) -> TaskResponse:
-    if task.status != "failed":
+    # Compare-and-set avoids creating multiple retry events when two requests
+    # race to retry the same failed task.
+    result = db.execute(
+        update(AnalysisTask)
+        .where(AnalysisTask.id == task.id, AnalysisTask.status == "failed")
+        .values(
+            status="queued",
+            score=None,
+            matched_keywords=[],
+            summary=None,
+            broker_error=None,
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
         raise HTTPException(status_code=409, detail="Only failed tasks can be retried")
-    task.status = "queued"
-    task.score = None
-    task.matched_keywords = []
-    task.summary = None
-    task.broker_error = None
-    task.outbox_events.append(OutboxEvent(event_type="analysis.score", status="pending", attempts=0))
+    db.add(OutboxEvent(task_id=task.id, event_type="analysis.score", status="pending", attempts=0))
     db.commit()
     db.refresh(task)
     return task_response(task)
