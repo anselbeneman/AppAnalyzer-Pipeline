@@ -1,12 +1,14 @@
 import logging
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 
 from .celery_app import celery_app
 from .database import SessionLocal
 from .models import AnalysisTask
 
 logger = logging.getLogger(__name__)
+STALE_PROCESSING_SECONDS = 300
 
 KEYWORDS = [
     "react", "node", "typescript", "python", "django",
@@ -26,12 +28,23 @@ def analyze_text(description: str, resume_text: str) -> tuple[int, list[str], st
 def score_application(self, task_id: int):
     db = SessionLocal()
     try:
-        # Atomic compare-and-set prevents concurrent duplicate deliveries from
-        # both processing a task or overwriting a completed result.
+        # Claim queued work, or reclaim processing work whose worker lease expired.
+        # The compare-and-set makes duplicate deliveries safe under concurrency.
+        stale_before = datetime.now(timezone.utc) - timedelta(seconds=STALE_PROCESSING_SECONDS)
         claimed = db.execute(
             update(AnalysisTask)
-            .where(AnalysisTask.id == task_id, AnalysisTask.status == "queued")
-            .values(status="processing", attempt_count=AnalysisTask.attempt_count + 1)
+            .where(
+                AnalysisTask.id == task_id,
+                or_(
+                    AnalysisTask.status == "queued",
+                    (AnalysisTask.status == "processing") & (AnalysisTask.updated_at < stale_before),
+                ),
+            )
+            .values(
+                status="processing",
+                attempt_count=AnalysisTask.attempt_count + 1,
+                updated_at=datetime.now(timezone.utc),
+            )
         )
         db.commit()
         if claimed.rowcount != 1:
@@ -54,8 +67,6 @@ def score_application(self, task_id: int):
     except Exception:
         db.rollback()
         logger.exception("analysis_worker_failed", extra={"task_id": task_id})
-        # Persist a safe failure marker; never expose raw exception strings that
-        # can include SQL, connection URLs, or credentials.
         db.execute(
             update(AnalysisTask)
             .where(AnalysisTask.id == task_id, AnalysisTask.status == "processing")
