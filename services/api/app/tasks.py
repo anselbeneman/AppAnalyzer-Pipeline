@@ -49,6 +49,16 @@ def score_application(self, task_id: int):
         db.commit()
         if claimed.rowcount != 1:
             current = db.get(AnalysisTask, task_id)
+            if current is not None and current.status == "processing":
+                # Do not acknowledge a redelivered message while another worker
+                # may still own the task. Retry after the processing lease so a
+                # lost worker can be recovered without concurrent execution.
+                if self.request.retries < 10:
+                    raise self.retry(countdown=STALE_PROCESSING_SECONDS + 5, max_retries=10)
+                current.status = "failed"
+                current.summary = "Task could not recover from an expired worker lease."
+                db.commit()
+                return {"status": "failed", "task_id": task_id}
             return {
                 "status": "missing" if current is None else "duplicate",
                 "task_id": task_id,
