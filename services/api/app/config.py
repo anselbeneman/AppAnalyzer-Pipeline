@@ -16,6 +16,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self):
+        if not self.internal_api_secret:
+            raise ValueError("INTERNAL_API_SECRET must not be empty")
         if self.app_env.lower() == "production":
             weak_secrets = {"dev-secret", "local-dev-only-change-me", "replace-with-shared-secret"}
             if len(self.internal_api_secret) < 32 or self.internal_api_secret in weak_secrets:
