@@ -17,14 +17,18 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_settings(self):
         if self.app_env.lower() == "production":
-            if len(self.internal_api_secret) < 32 or self.internal_api_secret == "dev-secret":
+            weak_secrets = {"dev-secret", "local-dev-only-change-me", "replace-with-shared-secret"}
+            if len(self.internal_api_secret) < 32 or self.internal_api_secret in weak_secrets:
                 raise ValueError("INTERNAL_API_SECRET must be a unique secret of at least 32 characters in production")
             if self.auto_create_tables:
                 raise ValueError("AUTO_CREATE_TABLES must be false in production; use Alembic migrations")
-            if self.database_url.startswith("sqlite"):
+            if not self.database_url.startswith("postgresql"):
                 raise ValueError("Production DATABASE_URL must use PostgreSQL")
-            if self.celery_broker_url.startswith("redis://"):
-                raise ValueError("Production Celery broker must use TLS (rediss://)")
+            if not all(
+                url.startswith("rediss://")
+                for url in (self.redis_url, self.celery_broker_url, self.celery_result_backend)
+            ):
+                raise ValueError("Production Redis URLs must use TLS (rediss://)")
         return self
 
 
