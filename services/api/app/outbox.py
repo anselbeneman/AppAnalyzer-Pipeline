@@ -22,8 +22,8 @@ def dispatch_batch(batch_size: int = 50) -> int:
     """Publish a batch of due events and return the number successfully sent."""
     now = datetime.now(timezone.utc)
     db = SessionLocal()
+    event_ids: list[int] = []
     try:
-        # Recover claims left behind by a crashed dispatcher.
         db.execute(
             update(OutboxEvent)
             .where(
@@ -39,6 +39,7 @@ def dispatch_batch(batch_size: int = 50) -> int:
             .with_for_update(skip_locked=True)
             .limit(batch_size)
         ).all()
+        event_ids = [event.id for event in events]
         for event in events:
             event.status = "processing"
         db.commit()
@@ -50,7 +51,7 @@ def dispatch_batch(batch_size: int = 50) -> int:
         db.close()
 
     published = 0
-    for event_id in [event.id for event in events]:
+    for event_id in event_ids:
         db = SessionLocal()
         try:
             event = db.get(OutboxEvent, event_id)
@@ -58,8 +59,6 @@ def dispatch_batch(batch_size: int = 50) -> int:
                 continue
             task_id = event.task_id
             try:
-                # Stable broker task id makes broker-side deduplication possible
-                # where supported; the worker also guards DB state transitions.
                 score_application.apply_async(args=[task_id], task_id=f"analysis-outbox-{event_id}")
                 event.status = "published"
                 event.last_error = None
@@ -74,7 +73,6 @@ def dispatch_batch(batch_size: int = 50) -> int:
                     delay = min(2 ** min(event.attempts, 8), MAX_BACKOFF_SECONDS)
                     event.available_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
                     event.status = "pending"
-                    # Avoid persisting exception strings that may contain URLs or credentials.
                     event.last_error = "Broker publish failed; see dispatcher logs."
                     db.commit()
                 logger.exception("outbox_publish_failed", extra={"outbox_event_id": event_id})
