@@ -1,9 +1,28 @@
+import hashlib
+import json
+
+from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import AnalysisTask, Application
+from app.models import AnalysisTask, Application, OutboxEvent
 from app.schemas import AnalyzeRequest, AnalyzeResponse, MetricsResponse, TaskResponse
-from app.tasks import score_application
+
+
+def _request_hash(payload: AnalyzeRequest) -> str:
+    canonical = json.dumps(
+        {
+            "company": payload.company,
+            "role": payload.role,
+            "description": payload.description,
+            "resumeText": payload.resumeText,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def task_response(task: AnalysisTask) -> TaskResponse:
@@ -19,67 +38,73 @@ def task_response(task: AnalysisTask) -> TaskResponse:
     )
 
 
-def enqueue_score_task(task: AnalysisTask, db: Session) -> None:
-    task.status = "queued"
-    task.broker_error = None
-    task.attempt_count += 1
-    db.commit()
-    db.refresh(task)
-
-    try:
-        score_application.delay(task.id)
-    except Exception as exc:
-        task.broker_error = str(exc)
-        db.commit()
-        db.refresh(task)
+def _replay_or_conflict(application: Application, payload_hash: str, db: Session) -> AnalyzeResponse:
+    if application.request_hash and application.request_hash != payload_hash:
+        raise HTTPException(status_code=409, detail="Idempotency key was already used with a different payload")
+    latest_task = (
+        db.query(AnalysisTask)
+        .filter(AnalysisTask.application_id == application.id)
+        .order_by(AnalysisTask.id.desc())
+        .first()
+    )
+    if latest_task is None:
+        raise HTTPException(status_code=409, detail="Idempotency key exists without an analysis task")
+    return AnalyzeResponse(
+        application_id=application.id,
+        task_id=latest_task.id,
+        status=latest_task.status,
+        idempotent_replay=True,
+    )
 
 
 def create_analysis(payload: AnalyzeRequest, db: Session) -> AnalyzeResponse:
+    payload_hash = _request_hash(payload)
     if payload.idempotencyKey:
-        existing_application = (
-            db.query(Application).filter(Application.idempotency_key == payload.idempotencyKey).first()
-        )
-        if existing_application is not None:
-            latest_task = (
-                db.query(AnalysisTask)
-                .filter(AnalysisTask.application_id == existing_application.id)
-                .order_by(AnalysisTask.id.desc())
-                .first()
-            )
-            if latest_task is not None:
-                return AnalyzeResponse(
-                    application_id=existing_application.id,
-                    task_id=latest_task.id,
-                    status=latest_task.status,
-                    idempotent_replay=True,
-                )
+        existing = db.query(Application).filter(
+            Application.idempotency_key == payload.idempotencyKey
+        ).first()
+        if existing is not None:
+            return _replay_or_conflict(existing, payload_hash, db)
 
     application = Application(
         idempotency_key=payload.idempotencyKey,
+        request_hash=payload_hash,
         company=payload.company,
         role=payload.role,
         description=payload.description,
         resume_text=payload.resumeText,
     )
+    task = AnalysisTask(status="queued", attempt_count=0, matched_keywords=[])
+    application.tasks.append(task)
+    task.outbox_events.append(OutboxEvent(event_type="analysis.score", status="pending", attempts=0))
     db.add(application)
-    db.flush()
-
-    task = AnalysisTask(application_id=application.id, status="queued", matched_keywords=[])
-    db.add(task)
-    db.commit()
+    try:
+        # Application, task and publish intent commit atomically.
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if payload.idempotencyKey:
+            existing = db.query(Application).filter(
+                Application.idempotency_key == payload.idempotencyKey
+            ).first()
+            if existing is not None:
+                return _replay_or_conflict(existing, payload_hash, db)
+        raise
     db.refresh(task)
-
-    enqueue_score_task(task, db)
-
     return AnalyzeResponse(application_id=application.id, task_id=task.id, status=task.status)
 
 
 def retry_analysis_task(task: AnalysisTask, db: Session) -> TaskResponse:
+    if task.status != "failed":
+        raise HTTPException(status_code=409, detail="Only failed tasks can be retried")
+    task.status = "queued"
     task.score = None
     task.matched_keywords = []
     task.summary = None
-    enqueue_score_task(task, db)
-
+    task.broker_error = None
+    task.outbox_events.append(OutboxEvent(event_type="analysis.score", status="pending", attempts=0))
+    db.commit()
+    db.refresh(task)
     return task_response(task)
 
 
@@ -93,8 +118,12 @@ def pipeline_metrics(db: Session) -> MetricsResponse:
         applications_total=db.query(func.count(Application.id)).scalar() or 0,
         tasks_total=db.query(func.count(AnalysisTask.id)).scalar() or 0,
         tasks_by_status=tasks_by_status,
-        broker_error_count=db.query(func.count(AnalysisTask.id)).filter(AnalysisTask.broker_error.is_not(None)).scalar() or 0,
-        pending_task_count=db.query(func.count(AnalysisTask.id)).filter(AnalysisTask.status.in_(["queued", "processing"])).scalar() or 0,
+        broker_error_count=db.query(func.count(OutboxEvent.id)).filter(
+            OutboxEvent.status == "pending", OutboxEvent.attempts > 0
+        ).scalar() or 0,
+        pending_task_count=db.query(func.count(AnalysisTask.id)).filter(
+            AnalysisTask.status.in_(["queued", "processing"])
+        ).scalar() or 0,
         completed_task_count=tasks_by_status.get("completed", 0),
         average_score=round(float(average_score), 2) if average_score is not None else None,
         total_attempts=total_attempts,
