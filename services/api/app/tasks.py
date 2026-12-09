@@ -2,6 +2,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, update
+from celery.exceptions import Retry
 
 from .celery_app import celery_app
 from .database import SessionLocal
@@ -74,6 +75,10 @@ def score_application(self, task_id: int):
         task.broker_error = None
         db.commit()
         return {"status": "completed", "task_id": task_id, "score": score}
+    except Retry:
+        # Celery retry is control flow, not a worker failure; preserve the
+        # processing lease so the delayed delivery can reclaim it later.
+        raise
     except Exception:
         db.rollback()
         logger.exception("analysis_worker_failed", extra={"task_id": task_id})
