@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -45,14 +45,16 @@ class AnalysisTask(Base):
 class OutboxEvent(Base):
     __tablename__ = "outbox_events"
     __table_args__ = (
+        Index("ix_outbox_status_available", "status", "available_at"),
+        Index("ix_outbox_task_id", "task_id"),
         CheckConstraint("status IN ('pending', 'processing', 'published')", name="ck_outbox_status"),
         CheckConstraint("attempts >= 0", name="ck_outbox_attempts_nonnegative"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    task_id: Mapped[int] = mapped_column(ForeignKey("analysis_tasks.id", ondelete="CASCADE"), index=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("analysis_tasks.id", ondelete="CASCADE"))
     event_type: Mapped[str] = mapped_column(String(80), default="analysis.score")
-    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     available_at = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_error: Mapped[str | None] = mapped_column(String(240), nullable=True)
