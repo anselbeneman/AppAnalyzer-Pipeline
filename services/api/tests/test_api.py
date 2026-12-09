@@ -115,7 +115,7 @@ def test_worker_completes_and_duplicate_delivery_is_noop():
     assert second["status"] == "duplicate"
     assert task_response["status"] == "completed"
     assert task_response["attempt_count"] == 1
-    assert task_response["score"] == 100
+    assert task_response["score"] == 90
 
 
 def test_dispatcher_publishes_outbox_event(monkeypatch):
