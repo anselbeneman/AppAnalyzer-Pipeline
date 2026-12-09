@@ -4,9 +4,9 @@ services:
     environment:
       POSTGRES_DB: worker_system
       POSTGRES_USER: worker
-      POSTGRES_PASSWORD: worker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-password}
     ports:
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
       - node_fastapi_pg:/var/lib/postgresql/data
     healthcheck:
@@ -17,10 +17,13 @@ services:
 
   redis:
     image: redis:7
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-local-dev-password}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - node_fastapi_redis:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a '$${REDIS_PASSWORD:-local-dev-password}' ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -30,15 +33,22 @@ services:
       context: ./services/api
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8001"
     environment:
-      DATABASE_URL: postgresql+psycopg://worker:worker@db:5432/worker_system
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-      INTERNAL_API_SECRET: local-shared-secret
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://worker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/worker_system
+      REDIS_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/1
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-local-dev-only-change-me}
       AUTO_CREATE_TABLES: "false"
       LOG_LEVEL: INFO
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     depends_on:
       db:
         condition: service_healthy
@@ -48,19 +58,35 @@ services:
   worker:
     build:
       context: ./services/api
-    command: celery -A app.celery_app.celery_app worker --loglevel=info
+    command: celery -A app.celery_app.celery_app worker --loglevel=info --queues=analysis
     environment:
-      DATABASE_URL: postgresql+psycopg://worker:worker@db:5432/worker_system
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-      INTERNAL_API_SECRET: local-shared-secret
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://worker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/worker_system
+      REDIS_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/1
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-local-dev-only-change-me}
       AUTO_CREATE_TABLES: "false"
       LOG_LEVEL: INFO
     depends_on:
       api:
-        condition: service_started
-      redis:
+        condition: service_healthy
+
+  dispatcher:
+    build:
+      context: ./services/api
+    command: python -m app.dispatch_outbox
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://worker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/worker_system
+      REDIS_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-local-dev-password}@redis:6379/1
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-local-dev-only-change-me}
+      AUTO_CREATE_TABLES: "false"
+      LOG_LEVEL: INFO
+    depends_on:
+      api:
         condition: service_healthy
 
   web:
@@ -68,12 +94,13 @@ services:
       context: ./apps/web
     environment:
       PYTHON_API_URL: http://api:8001
-      INTERNAL_API_SECRET: local-shared-secret
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-local-dev-only-change-me}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   node_fastapi_pg:
+  node_fastapi_redis:
