@@ -4,8 +4,8 @@ from pydantic import BaseModel, Field, field_validator
 class AnalyzeRequest(BaseModel):
     company: str = Field(min_length=1, max_length=180)
     role: str = Field(min_length=1, max_length=180)
-    description: str = Field(min_length=1)
-    resumeText: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=20000)
+    resumeText: str = Field(min_length=1, max_length=100000)
     idempotencyKey: str | None = Field(default=None, max_length=128)
 
     @field_validator("company", "role", "description", "resumeText")

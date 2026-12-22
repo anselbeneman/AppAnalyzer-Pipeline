@@ -1,64 +1,40 @@
 # Node + FastAPI Worker System Architecture
 
-## Folder Layout
+## Components
 
-```text
-node-fastapi-worker-system/
-  apps/
-    web/
-      app/                    # Next.js route tree and HTTP handlers
-      features/analyzer/      # UI feature components, state hook, browser API client and styles
-      server/python-api/      # typed client for the FastAPI service
-        errors.ts             # backend error envelope parsing
-        transport.ts          # backend timeout handling
-  services/
-    api/
-      app/
-        main.py               # FastAPI app factory and router composition
-        middleware.py         # request ID tracing
-        logging.py            # structured request logging
-        errors.py             # consistent API error envelopes
-        api/
-          deps.py             # API dependencies such as internal auth
-          router.py           # router composition
-          routes/             # HTTP route modules
-        services/
-          analysis.py         # idempotency, application/task workflow and metrics logic
-        models.py             # SQLAlchemy persistence models
-        schemas.py            # Pydantic request/response contracts
-        tasks.py              # Celery worker task implementation
-        celery_app.py         # Celery configuration
-        database.py           # engine/session setup
-      alembic/
-        versions/             # production schema migrations
-```
+- Next.js is the user-facing gateway and forwards requests through its typed Python client.
+- FastAPI owns request validation, persistence, idempotency and task state.
+- PostgreSQL is the durable source of truth.
+- The transactional outbox stores a publish intent in the same transaction as the application and task.
+- A dedicated dispatcher publishes outbox events to Celery/Redis.
+- Celery workers process analysis tasks and atomically claim queued records.
 
-## Dependency Rules
+## Durable task lifecycle
 
-- Next.js `app/` files expose HTTP and page routes only.
-- Frontend feature code lives under `features/`, with page composition, state, browser fetch calls and panels split into separate modules.
-- The Node gateway talks to Python only through `server/python-api/`.
-- `server/python-api/` owns timeout, internal headers, request ID propagation and response mapping.
-- Route handlers use `server/route-errors.ts` to preserve backend error status and metadata.
-- FastAPI route modules stay thin and delegate workflow logic to `services/`.
-- Alembic owns production schema migrations; `create_all` is kept only as a local/test convenience behind `AUTO_CREATE_TABLES`.
-- SQLAlchemy models do not import routers or services.
-- Celery task code can use persistence models, but HTTP route code should not embed worker behavior directly.
+1. The API inserts an application, queued task and pending outbox event in one transaction.
+2. The dispatcher claims due events using row locks (SKIP LOCKED) and a recoverable processing lease.
+3. It publishes the event to Celery and marks it published only after broker acceptance.
+4. Workers atomically change queued to processing; duplicate deliveries cannot process an already claimed/completed task.
+5. Results are committed to PostgreSQL.
 
-## Service Boundary
+The outbox provides **at-least-once delivery**. It cannot guarantee exactly-once publication across a database/broker boundary: if the dispatcher crashes after broker acceptance but before marking the event published, a duplicate message may be sent. Worker idempotency makes that safe.
 
-The Node service is the user-facing gateway. The Python service is the backend owner of persistence, async task state, idempotency and analysis workflow. Redis/Celery is treated as transport for background work, while PostgreSQL remains the source of truth.
+## Idempotency
 
-## Observability
+The API stores a SHA-256 fingerprint of normalized request fields. A repeated idempotency key with the same payload replays the original task. A key reused with different content returns HTTP 409. The unique database constraint remains the final concurrency guard.
 
-Node propagates `X-Request-ID` into FastAPI. FastAPI attaches that ID to every response and includes it in error envelopes, which makes failures traceable across the gateway/backend boundary. The gateway also enforces a backend timeout through `PYTHON_API_TIMEOUT_MS`.
+## Retry semantics
 
-FastAPI emits one structured request log per request with `request_id`, `method`, `path`, `status_code` and `duration_ms`.
+Only failed tasks can be manually retried. A retry resets result fields, returns the task to queued and inserts another outbox event transactionally. Completed tasks cannot be retried. Worker attempt count records actual processing claims, not broker publish attempts.
 
-## Idempotency And Retries
+## Service boundaries and observability
 
-Create requests can carry an `idempotencyKey`. FastAPI stores that key on the application row and replays the existing task response when the same key arrives again. Task publish attempts increment `attempt_count`, so retries are observable through task responses and `/metrics`.
+- Route handlers remain thin; workflow logic lives in services.
+- Node propagates X-Request-ID to FastAPI.
+- FastAPI emits structured request logs; request/resume content must never be logged.
+- Outbox publish failures store a sanitized message, while detailed exception traces remain in dispatcher logs.
+- Monitor pending outbox age, queued task age, failed tasks, dispatcher failures and worker health.
 
-## Why This Structure
+## Production constraints
 
-The layout makes the interview story clearer: separate UI, Node gateway, Python API, database models, worker tasks and service-level workflow logic. Each layer has one job, so future changes like adding authentication, replacing Celery or changing the UI do not require rewriting the entire project.
+Production requires PostgreSQL, a strong internal secret, TLS-protected Redis (rediss://) and Alembic-managed schema changes. The Compose stack is for local development only. See production-hardening.md.
